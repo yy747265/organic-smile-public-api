@@ -1,13 +1,14 @@
 import os
 import re
 import hmac
+import base64
 import hashlib
 from datetime import datetime, timedelta, timezone
 from typing import Any, Dict, List, Optional
 
 from bson import ObjectId
 from bson.errors import InvalidId
-from fastapi import Depends, FastAPI, Header, HTTPException, Request
+from fastapi import Depends, FastAPI, Header, HTTPException, Request, Response
 from fastapi.middleware.cors import CORSMiddleware
 from motor.motor_asyncio import AsyncIOMotorClient
 from pydantic import BaseModel, Field
@@ -171,16 +172,72 @@ def read_root():
     return {"status": "Public API is running"}
 
 
+PUBLIC_BASE = os.getenv("PUBLIC_BASE", "https://organic-smile-public-api.vercel.app")
+CACHE_PUBLIC = "public, max-age=30, s-maxage=60, stale-while-revalidate=300"
+CACHE_IMAGE = "public, max-age=31536000, s-maxage=31536000, immutable"
+
+
+def decode_data_uri(s: str):
+    try:
+        head, b64 = s.split(",", 1)
+        mime = head[5:].split(";")[0] or "image/jpeg"
+        return mime, base64.b64decode(b64)
+    except Exception:
+        return None, None
+
+
+def lighten(doc: dict) -> dict:
+    """الصور المحفوظة base64 بتتحول لروابط خفيفة (الرقم = طول الصورة، بيتغير لما الصورة تتغير)"""
+    pid = str(doc["_id"])
+    imgs = []
+    for i, img in enumerate(doc.get("images", [])):
+        if isinstance(img, int):
+            imgs.append(f"{PUBLIC_BASE}/api/img/{pid}/{i}?v={img}")
+        else:
+            imgs.append(img)
+    doc["images"] = imgs
+    return doc
+
+
 @app.get("/api/products")
-async def get_products():
+async def get_products(response: Response):
+    response.headers["Cache-Control"] = CACHE_PUBLIC
+    # قاعدة البيانات ما بتبعتش بايتات الصور خالص هنا، بس طولها
+    pipeline = [
+        {"$match": {"isActive": {"$ne": False}}},
+        {"$addFields": {"images": {"$map": {
+            "input": {"$ifNull": ["$images", []]},
+            "as": "im",
+            "in": {"$cond": [
+                {"$regexMatch": {"input": "$$im", "regex": "^data:image"}},
+                {"$strLenBytes": "$$im"},
+                "$$im",
+            ]},
+        }}}},
+    ]
     products = []
-    async for doc in db.products.find({"isActive": {"$ne": False}}):
-        products.append(serialize(doc))
+    async for doc in db.products.aggregate(pipeline):
+        products.append(lighten(serialize(doc)))
     return products
 
 
+@app.get("/api/img/{pid}/{idx}")
+async def product_image(pid: str, idx: int):
+    if idx < 0 or idx > 50:
+        raise HTTPException(status_code=404, detail="Image not found")
+    doc = await db.products.find_one({"_id": to_object_id(pid)}, {"images": {"$slice": [idx, 1]}})
+    images = (doc or {}).get("images", [])
+    if not images:
+        raise HTTPException(status_code=404, detail="Image not found")
+    mime, data = decode_data_uri(images[0])
+    if not data:
+        raise HTTPException(status_code=404, detail="Image not found")
+    return Response(content=data, media_type=mime, headers={"Cache-Control": CACHE_IMAGE})
+
+
 @app.get("/api/settings")
-async def get_settings():
+async def get_settings(response: Response):
+    response.headers["Cache-Control"] = CACHE_PUBLIC
     doc = await db.settings.find_one({"_id": "site"}, {"_id": 0})
     return doc or {"texts": {}, "ads": {}, "whatsapp": ""}
 
@@ -229,8 +286,9 @@ async def admin_save_settings(settings: Settings):
 
 # ---------- التقييمات: مسارات عامة ----------
 @app.get("/api/reviews")
-async def get_reviews():
+async def get_reviews(response: Response):
     """التقييمات المنشورة فقط (اللي الأدمن وافق عليها)."""
+    response.headers["Cache-Control"] = CACHE_PUBLIC
     reviews = []
     async for doc in db.reviews.find({"approved": True}).sort(REVIEW_SORT):
         reviews.append(public_review(doc))
